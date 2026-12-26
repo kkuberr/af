@@ -471,7 +471,7 @@ main() {
     [[ $(uname -s) == Linux ]] || die 'Этот скрипт запускается на Linux.'
     case ${1:-} in
         -h|--help|help) usage; return;;
-        build) cd "$HERE"; bash lab.sh build; return;;
+        build) build_local; return;;
         __restore) (( EUID == 0 )) || die 'Нужен root'; restore_session "$2"; return;;
         __watch) (( EUID == 0 )) || die 'Нужен root'; secure_state "$2"; watch_session "$2" "$3" "$4"; return;;
         __gate) (( EUID == 0 )) || die 'Нужен root'; secure_state "$2"; shift; run_gate "$@"; return;;
@@ -546,7 +546,7 @@ main() {
     cd "$HERE"
     # Собирать на каждом ПК: флаги march=native соответствуют именно его CPU.
     local exe=./ring-local
-    if have g++; then bash lab.sh build
+    if have g++; then build_local
     else
         [[ $(uname -m) == x86_64 && -f ring-amd64 ]] || die 'Нужен g++ для сборки на этом CPU.'
         exe=./ring-amd64; chmod u+x "$exe"; say 'g++ отсутствует: использую готовый ring-amd64.'
@@ -671,5 +671,16 @@ main() {
     # EXIT вызывается внутри main: его локальные state/out доступны обработчику.
     exit "$rc"
 }
+
+build_local() (
+    cd "$HERE"
+    have g++ || die 'Для сборки нужен g++.'
+    local tmp
+    tmp=$(mktemp ./ring-local.XXXXXX)
+    trap 'rm -f -- "$tmp"' EXIT
+    g++ -std=c++17 -O3 -march=native -Wall -Wextra main.cpp -o "$tmp"
+    mv -f -- "$tmp" ring-local
+    say 'Готов ring-local.'
+)
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
