@@ -1,13 +1,39 @@
 #pragma once
-// Linux UAPI. Нужны только системные заголовки. Все дескрипторы принадлежат процессу.
+
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <ostream>
+#include <string>
+#include <vector>
+
+#include <arpa/inet.h>
 #include <linux/bpf.h>
 #include <linux/if_link.h>
 #include <linux/if_xdp.h>
+#include <net/if.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
-#include <arpa/inet.h>
-#include <memory>
+#include <unistd.h>
+
+#include "lab.hpp"
 
 namespace driver {
+using lab::require;
+
+extern volatile sig_atomic_t stopped;
+uint64_t now_ns();
+void relax_cpu();
+void syscall_ok(int rc, const char *what);
+
 struct Fd {
     int fd = -1;
     Fd() = default;
@@ -19,6 +45,7 @@ struct Fd {
         fd = -1;
     }
 };
+
 inline int bpf(enum bpf_cmd op, union bpf_attr &a) {
     return int(syscall(SYS_bpf, op, &a, sizeof(a)));
 }

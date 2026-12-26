@@ -1,55 +1,38 @@
-
 #include <algorithm>
-#include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
-namespace lab {
-constexpr uint16_t EtherType = 0x88b5;
-constexpr size_t Ethernet = 14, Header = 40, Payload = Ethernet + Header;
-constexpr size_t MaxFrame = 1514;
-constexpr uint64_t Limit = 200000, TimeoutFlag = 1ull << 63;
-constexpr uint64_t BadDataFlag = 1ull << 62, TimeMask = BadDataFlag - 1;
-enum Type : uint32_t { Ready = 1, Data = 2, Stop = 3, StopAck = 4 };
+#include "lab.hpp"
 
-inline void require(bool condition, const char *message) {
-    if (!condition)
-        throw std::runtime_error(message);
-}
-inline void put(uint8_t *p, uint32_t x) {
-    p[0] = uint8_t(x >> 24);
-    p[1] = uint8_t(x >> 16);
-    p[2] = uint8_t(x >> 8);
-    p[3] = uint8_t(x);
-}
-inline uint32_t get(const uint8_t *p) {
-    return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | uint32_t(p[3]);
-}
-struct Config {
-    uint32_t id = 1, nodes = 3, bytes = 1024, run = 1, seconds = 600;
-    uint64_t timeout_ns = 1000000000ull, startup_ns = 120000000000ull;
-};
-struct Frame {
-    std::array<uint8_t, MaxFrame> storage{};
-    uint8_t *data = storage.data();
-    Frame() = default;
-    Frame(const Frame &f) { *this = f; }
-    Frame &operator=(const Frame &f) {
-        if (this != &f) {
-            require(f.length <= MaxFrame, "Frame too large");
-            data = storage.data();
-            length = f.length;
-            std::memcpy(data, f.data, length);
-        }
-        return *this;
-    }
-    uint32_t length = 0;
-    uint32_t field(size_t i) const { return get(data + Ethernet + 4 * i); }
-    void field(size_t i, uint32_t v) { put(data + Ethernet + 4 * i, v); }
-};
+#ifndef LAB_PROTOCOL_ONLY
+#ifndef __linux__
+#error "AF_XDP requires Linux"
+#endif
+
+#include <fcntl.h>
+#include <net/if.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "xdp.hpp"
+#endif
+
+namespace lab {
+
 inline void prepare(Frame &p, const Config &c, Type type, uint32_t cycle, uint32_t flags = 0) {
     std::fill_n(p.data, 6, 0xff);
     if (type != Data)
@@ -68,6 +51,7 @@ inline void prepare(Frame &p, const Config &c, Type type, uint32_t cycle, uint32
     p.field(9, flags);
     p.length = uint32_t(std::max<size_t>(60, Payload + (type == Data ? c.bytes : 0)));
 }
+
 inline bool decode(const Frame &p, const Config &c) {
     if (p.length < Payload || p.length > MaxFrame || p.data[12] != uint8_t(EtherType >> 8) ||
         p.data[13] != uint8_t(EtherType) || p.field(0) != 0x4c414258 || p.field(2) != c.run)
@@ -82,9 +66,11 @@ inline bool decode(const Frame &p, const Config &c) {
     require(p.length == expected, "Invalid frame size");
     return true;
 }
+
 inline uint8_t original(uint32_t cycle, uint32_t offset) {
     return uint8_t(cycle * 17u + offset * 13u);
 }
+
 inline bool verify(const Frame &p, const Config &c, uint32_t increments) {
     const auto cycle = p.field(8);
     uint32_t mismatch = 0;
@@ -92,10 +78,12 @@ inline bool verify(const Frame &p, const Config &c, uint32_t increments) {
         mismatch |= p.data[Payload + i] ^ uint8_t(original(cycle, i) + increments);
     return mismatch == 0;
 }
+
 inline void increment(Frame &p, const Config &c) {
     for (uint32_t i = 0; i < c.bytes; ++i)
         ++p.data[Payload + i];
 }
+
 // Проверка и изменение каждого принятого байта за один проход.
 inline bool transform(Frame &p, const Config &c, uint32_t cycle) {
     uint32_t mismatch = 0;
@@ -106,14 +94,18 @@ inline bool transform(Frame &p, const Config &c, uint32_t cycle) {
     }
     return mismatch == 0;
 }
+
 struct Event {
     uint64_t cycle, offset, duration, tx, gap;
 };
+
 struct Trace {
     std::vector<Event> events;
     uint64_t used = 0, omitted = 0, maxLocal = 0, maxGap = 0;
     bool enabled = false;
+
     explicit Trace(bool diag = false) : events(65536), enabled(diag) {}
+
     void record(uint64_t cycle, uint64_t offset, uint64_t duration, uint64_t tx, uint64_t gap) {
         if (used < events.size())
             events[used++] = {cycle, offset, duration, tx, gap};
@@ -121,6 +113,7 @@ struct Trace {
             ++omitted;
     }
 };
+
 struct Results {
     // Вся память создаётся и заполняется ДО обмена. Старшие биты — статус.
     std::vector<uint64_t> samples;
@@ -129,6 +122,7 @@ struct Results {
     size_t used = 0;
     uint64_t active_ns = 0;
     bool complete = false;
+
     explicit Results(size_t capacity) : samples(capacity, 0) {}
 };
 
@@ -308,42 +302,27 @@ bool stop_all(Transport &net, const Config &c, uint32_t count, bool failed) {
     }
     return false;
 }
+
 } // namespace lab
 
 #ifndef LAB_PROTOCOL_ONLY
-#ifndef __linux__
-#error "AF_XDP requires Linux"
-#endif
-#include <linux/if_link.h>
-#include <linux/if_xdp.h>
-#include <net/if.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <sys/resource.h>
-#include <sys/socket.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <sched.h>
-#include <signal.h>
-#include <time.h>
-#include <unistd.h>
-#include <cerrno>
-#include <cstdio>
-#include <cstdlib>
-#include <fstream>
-#include <iomanip>
-#include <iostream>
-#include <string>
 
+using driver::Xdp;
+using driver::syscall_ok;
 using lab::require;
-static volatile sig_atomic_t stopped = 0;
+
+namespace driver {
+volatile sig_atomic_t stopped = 0;
+
 static void on_signal(int) { stopped = 1; }
-static uint64_t now_ns() {
+
+uint64_t now_ns() {
     timespec t{};
     clock_gettime(CLOCK_MONOTONIC_RAW, &t);
     return uint64_t(t.tv_sec) * 1000000000 + uint64_t(t.tv_nsec);
 }
-static void relax_cpu() {
+
+void relax_cpu() {
 #if defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause");
 #elif defined(__aarch64__)
@@ -352,18 +331,17 @@ static void relax_cpu() {
     __asm__ __volatile__("" ::: "memory");
 #endif
 }
-static void syscall_ok(int rc, const char *what) {
+
+void syscall_ok(int rc, const char *what) {
     if (rc < 0)
         throw std::runtime_error(std::string(what) + ": " + strerror(errno));
 }
-struct Options {
-    lab::Config config;
-    std::string iface, out = "node1.csv";
-    uint32_t queue = 0;
-    size_t max_cycles = 32000000;
-    int cpu = -1, rt = 0;
-    bool automatic = false, diagnose = false, copy = false, skb = false, lock = true;
-};
+
+} // namespace driver
+
+using driver::on_signal;
+using driver::stopped;
+
 static uint64_t number(const std::string &s) {
     require(!s.empty() && s.find_first_not_of("0123456789") == std::string::npos,
             "Expected nonnegative integer");
@@ -372,6 +350,7 @@ static uint64_t number(const std::string &s) {
     require(used == s.size(), "Invalid integer");
     return n;
 }
+
 static Options options(int argc, char **argv) {
     Options o;
     o.config.id = 0;
@@ -452,9 +431,6 @@ static Options options(int argc, char **argv) {
     return o;
 }
 
-#include "xdp.hpp"
-using driver::Xdp;
-
 static void affinity(const Options &o) {
     if (o.cpu >= 0) {
         cpu_set_t set;
@@ -463,6 +439,7 @@ static void affinity(const Options &o) {
         syscall_ok(sched_setaffinity(0, sizeof(set), &set), "CPU affinity");
     }
 }
+
 static void realtime(const Options &o) {
     if (o.lock)
         syscall_ok(mlockall(MCL_CURRENT | MCL_FUTURE), "mlockall (check locked-memory limit)");
@@ -475,11 +452,13 @@ static void realtime(const Options &o) {
         syscall_ok(sched_setscheduler(0, SCHED_FIFO, &p), "SCHED_FIFO");
     }
 }
+
 static void normal() {
     sched_param p{};
     sched_setscheduler(0, SCHED_OTHER, &p);
     munlockall();
 }
+
 static void diagnostics(const Options &o, const lab::Trace &t, const Xdp &net, const rusage &before,
                         const rusage &after, uint64_t count, const std::string &error) {
     const auto prefix = o.out + ".node" + std::to_string(o.config.id);
@@ -506,6 +485,7 @@ static void diagnostics(const Options &o, const lab::Trace &t, const Xdp &net, c
     events.close();
     require(bool(events) && bool(log), "Could not write diagnostic files");
 }
+
 static int save(const Options &o, lab::Results &r, const std::string &error, const rusage &before,
                 const rusage &after) {
     std::ofstream out(o.out);
@@ -575,6 +555,7 @@ static int save(const Options &o, lab::Results &r, const std::string &error, con
         std::cerr << error << '\n';
     return !r.complete || failed || !error.empty() ? 1 : (pass ? 0 : 2);
 }
+
 int main(int argc, char **argv) {
     try {
         auto o = options(argc, argv);
